@@ -280,6 +280,15 @@ retire_misses=0
 while true; do
   locate
   if [ -z "$transcript" ] || [ ! -f "$transcript" ]; then
+    # Even before a transcript appears, retire promptly if the owning agy PID exited.
+    if pane_is_agy_transcript "$transcript"; then
+      pane_session_is_live "$sid" "$transcript"
+      if [ $? = 1 ]; then
+        screen_leave
+        pane_close_own "$sid"
+        exit 0
+      fi
+    fi
     # Clear once on the way into this state, then just overwrite the row --
     # erasing per poll would bank a frame per poll, the panel's own bug at a
     # slower tempo. \033[K after the text, so a longer previous row can't show
@@ -298,15 +307,16 @@ while true; do
   # then the pane stays on screen after the session that owns it is gone. The
   # pane is the one thing still running at that point, so it checks.
   #
-  # Costs one grep a minute, and only when there is a transcript to watch. Three
-  # consecutive misses before acting, so a registry that briefly does not list
-  # us -- a resume, a rewritten entry -- cannot retire a live pane.
+  # For Claude Code, this costs one grep a minute (3 misses before acting so a
+  # transiently rewritten registry file can't retire a live pane). For agy,
+  # which has no SessionEnd hook, liveness is a cheap `kill -0` on the owning
+  # PID — a dead PID never comes back, so check every poll tick (<=3s exit).
   retire_ticks=$((retire_ticks + 1))
   retire_every="${PANE_RETIRE_CHECK:-20}"
   retire_limit=3
   if pane_is_agy_transcript "$transcript"; then
-    retire_every="${PANE_RETIRE_CHECK:-4}"
-    retire_limit=2
+    retire_every="${PANE_RETIRE_CHECK:-1}"
+    retire_limit=1
   fi
   if [ "$retire_ticks" -ge "$retire_every" ]; then
     retire_ticks=0

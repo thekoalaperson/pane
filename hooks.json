@@ -6,6 +6,13 @@
         "command": "./bin/open-pane.sh",
         "timeout": 15
       }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/open-pane.sh",
+        "timeout": 10
+      }
     ]
   }
 }

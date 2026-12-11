@@ -487,14 +487,24 @@ pane_open() {  # $1=sid  $2=trans  $3=auto|manual
   find "$state" -name '*.pane' -mtime +1 2>/dev/null | while IFS= read -r old; do
     pane_is_foreign "$old" || rm -f "$old"
   done
+  find "$state" -name '*.pid' -mtime +1 -delete 2>/dev/null || true
 
   # Idempotency: if a live pane already exists for this session, don't reopen.
-  # Check the RECORDED backend's handle, not the ambient one.
-  local prev="$state/$sid.pane" pb ph
+  # Check the RECORDED backend's handle, not the ambient one. If the previous
+  # owner process has already exited (e.g. a quick `agy -c` resume before the
+  # watcher retired), adopt the live pane under our new owner pid.
+  local prev="$state/$sid.pane" pb ph po mine
   if [ -f "$prev" ]; then
     pb="$(pane_state_backend "$prev")"
     ph="$(pane_state_handle "$prev")"
-    if [ -n "$ph" ] && pane_alive "$ph" "$pb"; then return 2; fi
+    if [ -n "$ph" ] && pane_alive "$ph" "$pb"; then
+      po="$(pane_state_owner "$prev")"
+      mine="$(pane_owner_pid 2>/dev/null || true)"
+      if [ -n "$po" ] && [ -n "$mine" ] && [ "$po" != "$mine" ] && ! pane_owner_alive "$po"; then
+        pane_state_write "$prev" "$pb" "$ph" "$(pane_state_root "$prev")" "$mine"
+      fi
+      return 2
+    fi
   fi
 
   local poll="${PANE_POLL:-3}" split="${PANE_SPLIT:-vertically}" size="${PANE_SIZE:-25}"
@@ -1020,6 +1030,7 @@ pane_session_is_live() {  # $1=sid  [$2=transcript]
   if pane_is_agy_transcript "$trans"; then
     owner="$(pane_state_owner "$(pane_state_dir)/$want.pane")"
     [ -n "$owner" ] || return 2
+    kill -0 "$owner" 2>/dev/null || return 1
     pane_pid_is_agy "$owner" && return 0
     return 1
   fi
