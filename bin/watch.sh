@@ -130,6 +130,13 @@ shell_out() { screen_leave; pane_exec_shell; }
 locate() {
   if [ -n "$transcript" ] && [ -f "$transcript" ]; then return; fi
   transcript="$(find -L "$(pane_claude_dir)/projects" -name "$sid.jsonl" 2>/dev/null | head -1)"
+  if [ -z "$transcript" ]; then
+    local base cand
+    for base in "$HOME/.gemini/antigravity-cli/brain" "$HOME/.gemini/antigravity/brain" "$HOME/.gemini/antigravity-ide/brain"; do
+      cand="$base/$sid/.system_generated/logs/transcript.jsonl"
+      if [ -f "$cand" ]; then transcript="$cand"; return; fi
+    done
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -193,18 +200,49 @@ read_key() {
   esac
 }
 
+# Cached list of Antigravity subagent transcripts referenced by the parent
+# transcript; refreshed only when the parent transcript itself changes, so
+# idle polls still do nothing but `stat`.
+agy_parent_sig=""
+agy_sub_files=""
+refresh_agy_subs() {
+  local brain ids id cand
+  agy_sub_files=""
+  pane_is_agy_transcript "$transcript" || return 0
+  brain="$(dirname "$(dirname "$(dirname "$(dirname "$transcript")")")")"
+  [ -d "$brain" ] || return 0
+  ids="$(grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "$transcript" 2>/dev/null | sort -u)"
+  for id in $ids; do
+    [ "$id" = "$sid" ] && continue
+    cand="$brain/$id/.system_generated/logs/transcript.jsonl"
+    [ -f "$cand" ] && agy_sub_files="${agy_sub_files}${agy_sub_files:+
+}${cand}"
+  done
+}
+
 # Change signature: the session transcript PLUS the directory its subagents
 # write into. During a workflow fan-out the main transcript can sit still for
 # minutes while agents spend money, so watching it alone would freeze the panel.
 # Uses pane_stat_sig so it stays portable across GNU and BSD stat.
 signature() {
-  local agents="${transcript%.jsonl}/subagents" f
-  pane_stat_sig "$transcript"
+  local agents="${transcript%.jsonl}/subagents" f psig
+  psig="$(pane_stat_sig "$transcript")"
+  printf '%s\n' "$psig"
   if [ -d "$agents" ]; then
     # -newer than the transcript would miss idle agents; just fold them all in.
     find "$agents" -name '*.jsonl' -print 2>/dev/null | while IFS= read -r f; do
       pane_stat_sig "$f"
     done
+  elif pane_is_agy_transcript "$transcript"; then
+    if [ "$psig" != "$agy_parent_sig" ]; then
+      agy_parent_sig="$psig"
+      refresh_agy_subs
+    fi
+    if [ -n "$agy_sub_files" ]; then
+      printf '%s\n' "$agy_sub_files" | while IFS= read -r f; do
+        [ -n "$f" ] && pane_stat_sig "$f"
+      done
+    fi
   fi
 }
 
@@ -264,12 +302,18 @@ while true; do
   # consecutive misses before acting, so a registry that briefly does not list
   # us -- a resume, a rewritten entry -- cannot retire a live pane.
   retire_ticks=$((retire_ticks + 1))
-  if [ "$retire_ticks" -ge "${PANE_RETIRE_CHECK:-20}" ]; then
+  retire_every="${PANE_RETIRE_CHECK:-20}"
+  retire_limit=3
+  if pane_is_agy_transcript "$transcript"; then
+    retire_every="${PANE_RETIRE_CHECK:-4}"
+    retire_limit=2
+  fi
+  if [ "$retire_ticks" -ge "$retire_every" ]; then
     retire_ticks=0
-    pane_session_is_live "$sid"
+    pane_session_is_live "$sid" "$transcript"
     if [ $? = 1 ]; then
       retire_misses=$((retire_misses + 1))
-      if [ "$retire_misses" -ge 3 ]; then
+      if [ "$retire_misses" -ge "$retire_limit" ]; then
         screen_leave
         pane_close_own "$sid"
         exit 0

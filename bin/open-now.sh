@@ -28,7 +28,7 @@ fi
 # registered. That is exact, and in particular it does not care that two
 # sessions are running in the same directory, which is what defeated the
 # newest-transcript-for-this-cwd fallback below.
-sid="${CLAUDE_SESSION_ID:-}"
+sid="${1:-${CLAUDE_SESSION_ID:-}}"
 [ -z "$sid" ] && sid="$(pane_owner_sid 2>/dev/null)"
 trans=""
 resolver="$here/resolve-session.py"
@@ -46,12 +46,24 @@ fi
 if [ -z "$trans" ]; then
   if [ -n "$sid" ]; then
     trans="$(find "$(pane_claude_dir)/projects" -name "$sid.jsonl" 2>/dev/null | head -1)"
+    if [ -z "$trans" ]; then
+      for base in "$HOME/.gemini/antigravity-cli/brain" "$HOME/.gemini/antigravity/brain" "$HOME/.gemini/antigravity-ide/brain"; do
+        [ -f "$base/$sid/.system_generated/logs/transcript.jsonl" ] && { trans="$base/$sid/.system_generated/logs/transcript.jsonl"; break; }
+      done
+    fi
   else
     proj="$(pane_claude_dir)/projects/$(printf '%s' "$PWD" | sed 's#[/.]#-#g')"
     newest="$(ls -t "$proj"/*.jsonl 2>/dev/null | head -1)"
     [ -z "$newest" ] && newest="$(ls -t "$(pane_claude_dir)"/projects/*/*.jsonl 2>/dev/null | head -1)"
+    [ -z "$newest" ] && newest="$(ls -t "$HOME"/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl 2>/dev/null | head -1)"
     trans="$newest"
-    [ -n "$newest" ] && sid="$(basename "$newest" .jsonl)"
+    if [ -n "$newest" ]; then
+      if pane_is_agy_transcript "$newest"; then
+        sid="$(basename "$(dirname "$(dirname "$(dirname "$newest")")")")"
+      else
+        sid="$(basename "$newest" .jsonl)"
+      fi
+    fi
   fi
 fi
 

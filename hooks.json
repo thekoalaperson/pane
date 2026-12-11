@@ -1,0 +1,11 @@
+{
+  "pane": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./bin/open-pane.sh",
+        "timeout": 15
+      }
+    ]
+  }
+}

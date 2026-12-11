@@ -2677,5 +2677,161 @@ class TestWatchKeys(unittest.TestCase):
             os.close(fd)
 
 
+class TestAgy(Base):
+    """Antigravity CLI (agy) transcripts, subagents, pricing, hooks, and render."""
+
+    @staticmethod
+    def _iso_ago(secs):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - secs))
+
+    def _agy_transcript(self, sid, lines, brain_root=None):
+        brain = brain_root or os.path.join(
+            self.tmp, "home", ".gemini", "antigravity-cli", "brain")
+        path = os.path.join(
+            brain, sid, ".system_generated", "logs", "transcript.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write(path, lines)
+        return path
+
+    def _planner(self, step, model="gemini-4-neon-high", inp=10000,
+                 cache=50000, out=500, ts=None):
+        return {
+            "step_index": step,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": ts or self._iso_ago(60),
+            "model": model,
+            "input_tokens": inp,
+            "cache_read_tokens": cache,
+            "output_tokens": out,
+        }
+
+    def test_agy_transcript_parses_dedups_and_prices_gemini(self):
+        sid = "11111111-1111-1111-1111-111111111111"
+        path = self._agy_transcript(sid, [
+            {"step_index": 0, "type": "USER_INPUT", "content": "hi"},
+            self._planner(1, inp=100000, cache=200000, out=2000),
+            self._planner(1, inp=100000, cache=200000, out=2000),  # dup step
+            self._planner(3, model="gemini-4-hydrogen", inp=50000, cache=0, out=1000),
+        ])
+        res = self.scan.session(sid, path)
+        self.assertIn("gemini-4-neon-high", res["models"])
+        self.assertIn("gemini-4-hydrogen", res["models"])
+        self.assertEqual(res["models"]["gemini-4-neon-high"]["turns"], 1)
+        self.assertGreater(res["cost"], 0.0)
+        self.assertFalse(self.pricing.is_exact("gemini-4-neon-high"))
+        self.assertEqual(res["context"], ("gemini-4-hydrogen", 50000))
+
+    def test_agy_subagent_spend_is_attributed_to_parent(self):
+        parent_id = "22222222-2222-2222-2222-222222222222"
+        child_id = "33333333-3333-3333-3333-333333333333"
+        parent_path = self._agy_transcript(parent_id, [
+            self._planner(1, inp=50000, cache=0, out=1000),
+            {"step_index": 2, "type": "GENERIC",
+             "content": "Launched invoke_subagent conversationId=%s" % child_id},
+        ])
+        self._agy_transcript(child_id, [
+            self._planner(1, model="gemini-4-carbon", inp=200000, cache=0, out=4000),
+        ])
+        res = self.scan.session(parent_id, parent_path)
+        self.assertEqual(len(res["agents"]), 1)
+        self.assertEqual(res["agents"][0]["name"], child_id[:8])
+        self.assertGreater(res["agent_cost"], 0.0)
+        self.assertAlmostEqual(res["cost"], res["self_cost"] + res["agent_cost"], places=6)
+
+    def test_agy_render_never_leaks_claude_account_and_fits_width(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home, exist_ok=True)
+        # Put a real-looking ~/.claude.json in HOME: an agy pane must ignore it.
+        with open(os.path.join(home, ".claude.json"), "w") as f:
+            json.dump({
+                "oauthAccount": {"displayName": "ClaudePerson",
+                                 "organizationType": "claude_max"},
+                "cachedUsageUtilization": {
+                    "fetchedAt": int(time.time() * 1000),
+                    "limits": [{"group": "weekly", "kind": "weekly_all",
+                                "percent": 77, "resets_at": self._iso_ago(-3600)}],
+                },
+            }, f)
+        sid = "44444444-4444-4444-4444-444444444444"
+        path = self._agy_transcript(sid, [
+            self._planner(1, inp=120000, cache=300000, out=2500),
+        ])
+        render = os.path.abspath(os.path.join(HERE, "..", "lib", "render.py"))
+        env = dict(os.environ)
+        env.update({"HOME": home, "PANE_NO_NETWORK": "1", "NO_COLOR": "1",
+                    "COLUMNS": "54",
+                    "XDG_STATE_HOME": os.path.join(self.tmp, "state"),
+                    "XDG_CONFIG_HOME": os.path.join(self.tmp, "config")})
+        for tab in ("live", "limits", "models", "agents", "trend", "account"):
+            r = subprocess.run([sys.executable, render, sid, path, tab],
+                               stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("ClaudePerson", r.stdout)
+            self.assertNotIn("77%", r.stdout)
+            if tab == "live":
+                self.assertIn("gem-4-neon", r.stdout)
+                self.assertIn("~", r.stdout)
+                self.assertIn("tokens", r.stdout)
+            if tab == "limits":
+                self.assertIn("no local quota cache for agy", r.stdout)
+            if tab == "account":
+                self.assertIn("agy", r.stdout)
+
+    def test_agy_session_start_hook_opens_pane_and_emits_valid_json(self):
+        home = os.path.join(self.tmp, "home")
+        fake_bin = os.path.join(self.tmp, "bin")
+        state = os.path.join(self.tmp, "state")
+        os.makedirs(fake_bin, exist_ok=True)
+        tmux = os.path.join(fake_bin, "tmux")
+        with open(tmux, "w") as f:
+            f.write("#!/bin/sh\n"
+                    "if [ \"$1\" = split-window ]; then echo %99; exit 0; fi\n"
+                    "if [ \"$1\" = list-panes ]; then echo %99; exit 0; fi\n"
+                    "exit 0\n")
+        os.chmod(tmux, 0o755)
+
+        sid = "55555555-5555-5555-5555-555555555555"
+        path = self._agy_transcript(sid, [self._planner(1)])
+        hook = os.path.abspath(os.path.join(HERE, "..", "bin", "open-pane.sh"))
+        payload = json.dumps({
+            "conversationId": sid,
+            "transcriptPath": path,
+            "hookEventName": "SessionStart",
+        })
+        env = dict(os.environ)
+        env.update({
+            "HOME": home,
+            "PATH": fake_bin + ":" + env.get("PATH", ""),
+            "TMUX": "/tmp/tmux-fake,1,0",
+            "TMUX_PANE": "%1",
+            "PANE_BACKEND": "tmux",
+            "XDG_STATE_HOME": state,
+        })
+        r = subprocess.run(["bash", hook], input=payload, capture_output=True,
+                           text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {})
+        pane_file = os.path.join(state, "pane", sid + ".pane")
+        self.assertTrue(os.path.isfile(pane_file))
+        with open(pane_file) as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines[:2], ["tmux", "%99"])
+
+        # Unsupported terminal must also emit `{}` so agy never logs a parse error.
+        env_unsup = dict(os.environ)
+        for k in ("TMUX", "TMUX_PANE", "HERDR_ENV", "HERDR_PANE_ID",
+                  "ORCA_TERMINAL_HANDLE", "WEZTERM_PANE", "ITERM_SESSION_ID",
+                  "TERM_PROGRAM", "PANE_BACKEND"):
+            env_unsup.pop(k, None)
+        env_unsup.update({"HOME": home, "XDG_STATE_HOME": state})
+        r2 = subprocess.run(["bash", hook], input=payload, capture_output=True,
+                            text=True, env=env_unsup)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(json.loads(r2.stdout), {})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -15,10 +15,46 @@ Three things this gets right that the subprocess did not:
    parent is the only way their models show up at all.
 3. Cache TTL. 1-hour cache writes cost 2x input, not 1.25x.
 """
-import json, os, glob, time
+import json, os, glob, re, time
 
-SCAN_CACHE_VERSION = 5
+SCAN_CACHE_VERSION = 6
 SCAN_CACHE_MAX = 600      # entries; oldest-touched evicted beyond this
+
+_UUID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def is_agy_transcript(path):
+    """True when `path` is an Antigravity CLI/App/IDE transcript.jsonl."""
+    if not path:
+        return False
+    norm = os.path.normpath(path)
+    parts = norm.split(os.sep)
+    if os.path.basename(norm) == "transcript.jsonl" and (
+            ".system_generated" in parts or "brain" in parts):
+        return True
+    return any(p.startswith("antigravity") for p in parts)
+
+
+def agy_brain_root(path):
+    """Brain root directory containing `<conv-id>/.system_generated/logs/transcript.jsonl`."""
+    norm = os.path.normpath(path)
+    parts = norm.split(os.sep)
+    if "brain" in parts:
+        idx = len(parts) - 1 - parts[::-1].index("brain")
+        return os.sep.join(parts[:idx + 1]) or os.sep
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(norm))))
+
+
+def agy_sid_of(path):
+    """Conversation UUID owning an Antigravity transcript."""
+    norm = os.path.normpath(path)
+    parts = norm.split(os.sep)
+    if "brain" in parts:
+        idx = len(parts) - 1 - parts[::-1].index("brain")
+        if idx + 1 < len(parts):
+            return parts[idx + 1]
+    return os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(norm))))
 
 # One shape for a per-model tally, so scan_file and _merge can never drift apart
 # and silently drop a field on the way up.
@@ -133,9 +169,61 @@ class Scanner:
         first = 0.0
         last_ctx = None
         last_cost = 0.0
+        agy_file = is_agy_transcript(path)
+        own_agy_sid = agy_sid_of(path) if agy_file else None
+        subagent_ids = set()
         try:
             with open(path, "r", errors="ignore") as f:
                 for line in f:
+                    if '"PLANNER_RESPONSE"' in line:
+                        try:
+                            o = json.loads(line)
+                        except Exception:
+                            continue
+                        if o.get("type") != "PLANNER_RESPONSE":
+                            continue
+                        step_idx = o.get("step_index")
+                        if step_idx is not None:
+                            key = ("agy", step_idx)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                        name = o.get("model") or "unknown"
+                        u = {
+                            "input_tokens": o.get("input_tokens") or 0,
+                            "output_tokens": o.get("output_tokens") or 0,
+                            "cache_read_input_tokens": o.get("cache_read_tokens") or 0,
+                            "cache_creation_input_tokens": 0,
+                        }
+                        m = models.setdefault(name, dict(MODEL_ZERO))
+                        c = self.pricing.cost(name, u)
+                        m["cost"] += c
+                        m["input"] += u["input_tokens"]
+                        m["output"] += u["output_tokens"]
+                        m["cache_read"] += u["cache_read_input_tokens"]
+                        m["turns"] += 1
+                        last_cost = c
+                        outputs.append(u["output_tokens"])
+                        ctx = u["input_tokens"] + u["cache_read_input_tokens"]
+                        last_ctx = (name, ctx)
+                        ts = o.get("created_at")
+                        if ts:
+                            e = _epoch(ts)
+                            if e > last:
+                                last = e
+                            if e and (not first or e < first):
+                                first = e
+                            if e:
+                                hb = str(int(e // 3600))
+                                hours[hb] = hours.get(hb, 0.0) + c
+                        continue
+                    if agy_file and ("conversationId" in line
+                                     or "conversation_id" in line
+                                     or "invoke_subagent" in line):
+                        for uid in _UUID_RE.findall(line):
+                            if uid != own_agy_sid:
+                                subagent_ids.add(uid)
+                        continue
                     # Cheap prefilter: most lines are user turns / tool results.
                     if '"usage"' not in line:
                         if ('"teamName"' in line or '"agentName"' in line
@@ -225,14 +313,15 @@ class Scanner:
                 "first": first, "last": last, "last_ctx": last_ctx,
                 "last_cost": last_cost,
                 "title": title, "branch": branch, "version": version,
-                "effort": effort, "pmode": pmode}
+                "effort": effort, "pmode": pmode,
+                "subagent_ids": sorted(subagent_ids)}
         self._cache["files"][path] = {"sig": sig, "data": data,
                                       "seen": int(time.time())}
         self._dirty = True
         return data
 
     # -- one session, including its subagents --------------------------------
-    def subagent_files(self, sid, transcript):
+    def subagent_files(self, sid, transcript, own=None):
         """Transcripts of every agent this session spawned.
 
         Claude Code nests them under a directory named for the parent session:
@@ -241,15 +330,24 @@ class Scanner:
             <project>/<sid>/subagents/agent-<id>.jsonl             Task agents
             <project>/<sid>/subagents/workflows/<wf>/agent-*.jsonl workflow fan-out
 
-        That directory name is the parent link, so no content scan is needed to
-        decide membership. A few agents also run with a different cwd and land
-        in another project directory; those are matched on `teamName` instead,
-        but only among files touched since this session started.
+        Antigravity stores each subagent as its own conversation under the same
+        brain directory (`<brain>/<sub-id>/.system_generated/logs/transcript.jsonl`),
+        referenced by conversationId in the parent transcript.
         """
         if not (sid and transcript):
             return []
-        proj = os.path.dirname(transcript)
         found = set()
+        if is_agy_transcript(transcript):
+            brain = agy_brain_root(transcript)
+            for sub_id in (own or {}).get("subagent_ids") or []:
+                if sub_id == sid:
+                    continue
+                cand = os.path.join(
+                    brain, sub_id, ".system_generated", "logs", "transcript.jsonl")
+                if os.path.isfile(cand):
+                    found.add(cand)
+            return sorted(found)
+        proj = os.path.dirname(transcript)
         base = os.path.join(proj, sid, "subagents")
         if os.path.isdir(base):
             for root, _dirs, names in os.walk(base):
@@ -281,11 +379,11 @@ class Scanner:
             result["meta"] = {k: own.get(k) for k in
                               ("title", "branch", "version", "effort", "pmode", "cwd")}
 
-        paths = list(self.subagent_files(sid, transcript))
+        paths = list(self.subagent_files(sid, transcript, own=own))
 
         # Agents launched with a different cwd land in a sibling project dir.
         # Bound that search to files touched since this session began.
-        if cross_project and started:
+        if cross_project and started and not is_agy_transcript(transcript):
             team = team_of(sid)
             root = os.path.dirname(os.path.dirname(transcript))
             seen = {os.path.abspath(p) for p in paths}
@@ -426,6 +524,15 @@ class Resolver:
         for p in self._all():
             if os.path.basename(p) == sid + ".jsonl":
                 return p
+        if self.root == os.path.join(claude_dir(), "projects"):
+            for base in ("~/.gemini/antigravity-cli/brain",
+                         "~/.gemini/antigravity/brain",
+                         "~/.gemini/antigravity-ide/brain"):
+                cand = os.path.join(
+                    os.path.expanduser(base), sid,
+                    ".system_generated", "logs", "transcript.jsonl")
+                if os.path.isfile(cand):
+                    return cand
         return None
 
     def parent_of(self, info):
@@ -548,6 +655,8 @@ def _walk_jsonl(root):
 
 def _agent_label(path):
     """Readable name for an agent transcript that carries no agentName."""
+    if is_agy_transcript(path):
+        return agy_sid_of(path)[:8]
     name = os.path.basename(path)[:-6]
     if name.startswith("agent-"):
         name = name[6:]

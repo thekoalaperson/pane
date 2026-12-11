@@ -324,12 +324,44 @@ pane_session_of_pid() {  # $1=pid -> session id | empty
   pane_json_field sessionId < "$f"
 }
 
-# The pid of the Claude Code process we are running under, walking up from here.
+# True when $1 points at an Antigravity (agy / Antigravity App / IDE) transcript.
+pane_is_agy_transcript() {  # $1=transcript path
+  case "${1:-}" in
+    */.gemini/antigravity*/brain/*/transcript.jsonl) return 0 ;;
+    */brain/*/.system_generated/logs/transcript.jsonl) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when $1 is a live Antigravity CLI/App/IDE process.
+pane_pid_is_agy() {  # $1=pid
+  local pid="$1"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  case "$(ps -o comm= -p "$pid" 2>/dev/null)" in
+    *agy*|*antigravity*|*language_server*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when $1 is a live session process (either Claude Code or Antigravity).
+pane_owner_alive() {  # $1=pid
+  pane_session_of_pid "$1" >/dev/null 2>&1 || pane_pid_is_agy "$1"
+}
+
+# The pid of the Claude Code or Antigravity process we are running under, walking up from here.
 pane_owner_pid() {
   local pid=$$ depth=0
   while [ "$depth" -lt 12 ]; do
-    case "$pid" in ''|0|1|*[!0-9]*) return 1 ;; esac
+    case "$pid" in ''|0|1|*[!0-9]*) break ;; esac
     if pane_session_of_pid "$pid" >/dev/null 2>&1; then printf '%s' "$pid"; return 0; fi
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    depth=$((depth + 1))
+  done
+  pid=$$; depth=0
+  while [ "$depth" -lt 12 ]; do
+    case "$pid" in ''|0|1|*[!0-9]*) return 1 ;; esac
+    if pane_pid_is_agy "$pid"; then printf '%s' "$pid"; return 0; fi
     pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
     depth=$((depth + 1))
   done
@@ -351,7 +383,7 @@ pane_is_foreign() {  # $1=state file
   local owner mine
   owner="$(pane_state_owner "$1")"
   [ -n "$owner" ] || return 1
-  pane_session_of_pid "$owner" >/dev/null 2>&1 || return 1
+  pane_owner_alive "$owner" || return 1
   mine="$(pane_owner_pid 2>/dev/null)"
   [ -n "$mine" ] && [ "$mine" = "$owner" ] && return 1
   return 0
@@ -367,8 +399,13 @@ pane_plugin_root() {
 # Version string for user-facing messages. Read from plugin.json without needing
 # python or jq, so it works in the same stripped environments the hooks run in.
 pane_plugin_version() {
+  local root v
+  root="$(pane_plugin_root)"
+  v="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$root/.claude-plugin/plugin.json" 2>/dev/null | head -1)"
+  [ -n "$v" ] && { printf '%s' "$v"; return; }
   sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    "$(pane_plugin_root)/.claude-plugin/plugin.json" 2>/dev/null | head -1
+    "$root/.antigravity-plugin/plugin.json" 2>/dev/null | head -1
 }
 
 # Third line of the state file: the plugin root the pane was launched from.
@@ -968,15 +1005,24 @@ pane_close_recorded() {  # $1=state file -> 0 when the pane is gone
   return 0
 }
 
-# Is Claude Code still running the session $1?
-#   0 = live   1 = ended   2 = unknown (no registry to consult)
+# Is the session $1 still running?
+#   0 = live   1 = ended   2 = unknown (no registry / owner pid to consult)
 #
-# "Unknown" is a distinct answer on purpose: an older Claude Code keeps no
-# ~/.claude/sessions registry, and reading "no entry" as "ended" there would
-# retire every pane on the machine. Only an entry's ABSENCE FROM A REGISTRY
-# THAT IS OTHERWISE IN USE means the session is over.
-pane_session_is_live() {  # $1=sid
-  local want="$1" dir found pid
+# For Antigravity sessions (no SessionEnd hook, no sessions registry),
+# liveness is the recorded owner pid in the pane's state file.
+#
+# For Claude Code, "Unknown" is a distinct answer on purpose: an older Claude
+# Code keeps no ~/.claude/sessions registry, and reading "no entry" as "ended"
+# there would retire every pane on the machine. Only an entry's ABSENCE FROM A
+# REGISTRY THAT IS OTHERWISE IN USE means the session is over.
+pane_session_is_live() {  # $1=sid  [$2=transcript]
+  local want="$1" trans="${2:-}" dir found pid owner
+  if pane_is_agy_transcript "$trans"; then
+    owner="$(pane_state_owner "$(pane_state_dir)/$want.pane")"
+    [ -n "$owner" ] || return 2
+    pane_pid_is_agy "$owner" && return 0
+    return 1
+  fi
   dir="$(pane_claude_dir)/sessions"
   [ -d "$dir" ] || return 2
   ls "$dir"/*.json >/dev/null 2>&1 || return 2

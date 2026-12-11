@@ -35,7 +35,7 @@ import sys, os, re, glob, shutil, time, unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pricing import Pricing            # noqa: E402
-from usage import Scanner, claude_dir  # noqa: E402
+from usage import Scanner, claude_dir, is_agy_transcript, agy_brain_root  # noqa: E402
 import account as acct                 # noqa: E402
 
 sid = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -118,8 +118,9 @@ GREEN, YELLOW, RED, CYAN, MAG, BLUE, WHITE, GREY = (
 def model_color(name):
     if "fable" in name or "mythos" in name: return YELLOW
     if "opus" in name: return MAG
-    if "sonnet" in name: return CYAN
-    if "haiku" in name: return GREEN
+    if "sonnet" in name or "carbon" in name: return CYAN
+    if "haiku" in name or "hydrogen" in name or "flash" in name or "argon" in name: return GREEN
+    if "neon" in name or "gemini" in name or "gem-" in name or "pro" in name: return BLUE
     return WHITE
 
 
@@ -218,7 +219,7 @@ def money(v):
 
 
 def short_model(m):
-    m = (m or "?").replace("claude-", "")
+    m = (m or "?").replace("claude-", "").replace("gemini-", "gem-")
     return re.sub(r"-20\d{6}$", "", m)
 
 
@@ -367,7 +368,17 @@ def locate(sid, transcript):
     if transcript and os.path.exists(transcript):
         return transcript
     hits = glob.glob(os.path.join(glob.escape(claude_dir()), "projects", "*", sid + ".jsonl"))
-    return hits[0] if hits else ""
+    if hits:
+        return hits[0]
+    for base in ("~/.gemini/antigravity-cli/brain",
+                 "~/.gemini/antigravity/brain",
+                 "~/.gemini/antigravity-ide/brain"):
+        cand = os.path.join(
+            os.path.expanduser(base), sid,
+            ".system_generated", "logs", "transcript.jsonl")
+        if os.path.exists(cand):
+            return cand
+    return ""
 
 
 # ---- gather ---------------------------------------------------------------
@@ -381,15 +392,18 @@ scan = Scanner(pricing)
 sess = scan.session(sid, transcript)
 meta = sess.get("meta") or {}
 
+IS_AGY = is_agy_transcript(transcript)
+
 # Account facts are strictly optional: a missing or renamed cache hides rows
-# rather than breaking the panel.
-account = acct.Account()
+# rather than breaking the panel. Never read Claude Code's ~/.claude.json for
+# an Antigravity session — showing Claude's limits on an agy session would be wrong.
+account = None if IS_AGY else acct.Account()
 try:
-    ident = account.identity() if SHOW_ACCOUNT else None
+    ident = account.identity() if (account and SHOW_ACCOUNT) else None
 except Exception:
     ident = None
 try:
-    limits = account.limits() if SHOW_LIMITS else None
+    limits = account.limits() if (account and SHOW_LIMITS) else None
 except Exception:
     limits = None
 
@@ -604,7 +618,7 @@ def draw_burn():
     if not SHOW_BLOCKS:
         return
     try:
-        blk = scan.active_block()
+        blk = scan.active_block(root=agy_brain_root(transcript) if IS_AGY else None)
     except Exception:
         blk = None
     if not blk:
@@ -698,9 +712,13 @@ def tab_live():
 def tab_limits():
     if not limits:
         sect("RATE LIMITS")
-        out.append(line("  %sno cached limit data%s" % (GREY, RESET)))
-        out.append(line("  %s(Claude Code writes it;%s" % (GREY, RESET)))
-        out.append(line("  %s we never fetch it)%s" % (GREY, RESET)))
+        if IS_AGY:
+            out.append(line("  %sno local quota cache for agy%s" % (GREY, RESET)))
+            out.append(line("  %s(run portal or agy usage)%s" % (GREY, RESET)))
+        else:
+            out.append(line("  %sno cached limit data%s" % (GREY, RESET)))
+            out.append(line("  %s(Claude Code writes it;%s" % (GREY, RESET)))
+            out.append(line("  %s we never fetch it)%s" % (GREY, RESET)))
         return
     age = "as of %s ago" % dur(LIM_AGE) if LIM_AGE is not None else "age unknown"
     sect("RATE LIMITS", age)
@@ -825,12 +843,13 @@ def tab_agents():
 
 def tab_trend():
     try:
-        hist = account.history()
+        hist = account.history() if account else None
     except Exception:
         hist = None
     if not hist:
         sect("TREND")
-        out.append(line("  %sno history cache yet%s" % (GREY, RESET)))
+        out.append(line("  %s%s%s" % (
+            GREY, "no history cache for agy" if IS_AGY else "no history cache yet", RESET)))
         return
     sect("7 DAYS", "tokens · account-wide", "account-wide", "tokens")
     days = hist["days"]
@@ -910,6 +929,8 @@ def tab_account():
         kv("mode", " · ".join(ef), out, kw=8, col=GREY)
     if meta.get("version"):
         kv("client", "claude code %s" % meta["version"], out, kw=8, col=GREY)
+    elif IS_AGY:
+        kv("client", "agy", out, kw=8, col=GREY)
     if sess.get("started"):
         kv("started", pick(max(0, W - 12),
                            "%s · up %s" % (hm(sess["started"]),
