@@ -2832,6 +2832,101 @@ class TestAgy(Base):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(json.loads(r2.stdout), {})
 
+    def test_agy_pre_invocation_opens_once_on_resume_and_skips_followups(self):
+        home = os.path.join(self.tmp, "home")
+        fake_bin = os.path.join(self.tmp, "bin")
+        state = os.path.join(self.tmp, "state")
+        os.makedirs(fake_bin, exist_ok=True)
+        calls = os.path.join(self.tmp, "tmux.log")
+        tmux = os.path.join(fake_bin, "tmux")
+        with open(tmux, "w") as f:
+            f.write("#!/bin/sh\n"
+                    "echo \"$*\" >> %r\n"
+                    "if [ \"$1\" = split-window ]; then echo %%77; exit 0; fi\n"
+                    "if [ \"$1\" = list-panes ]; then echo %%77; exit 0; fi\n"
+                    "exit 0\n" % calls)
+        os.chmod(tmux, 0o755)
+
+        sid = "66666666-6666-6666-6666-666666666666"
+        path = self._agy_transcript(sid, [self._planner(1)])
+        hook = os.path.abspath(os.path.join(HERE, "..", "bin", "open-pane.sh"))
+        env = dict(os.environ)
+        env.update({
+            "HOME": home,
+            "PATH": fake_bin + ":" + env.get("PATH", ""),
+            "TMUX": "/tmp/tmux-fake,1,0",
+            "TMUX_PANE": "%1",
+            "PANE_BACKEND": "tmux",
+            "XDG_STATE_HOME": state,
+        })
+
+        # Mid-turn follow-up (invocationNum > 0) must be a pure no-op.
+        mid = json.dumps({
+            "conversationId": sid, "transcriptPath": path,
+            "hookEventName": "PreInvocation", "invocationNum": 2,
+        })
+        r_mid = subprocess.run(["bash", hook], input=mid, capture_output=True,
+                               text=True, env=env)
+        self.assertEqual(r_mid.returncode, 0, r_mid.stderr)
+        self.assertEqual(json.loads(r_mid.stdout), {})
+        self.assertFalse(os.path.exists(calls))
+
+        # Turn start (invocationNum == 0) on a resumed session opens the pane.
+        first = json.dumps({
+            "conversationId": sid, "transcriptPath": path,
+            "hookEventName": "PreInvocation", "invocationNum": 0,
+        })
+        r1 = subprocess.run(["bash", hook], input=first, capture_output=True,
+                            text=True, env=env)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(json.loads(r1.stdout), {})
+        pane_file = os.path.join(state, "pane", sid + ".pane")
+        self.assertTrue(os.path.isfile(pane_file))
+
+        # Simulate user toggling the pane off mid-session: a subsequent turn
+        # in the same process must NOT reopen it.
+        os.unlink(pane_file)
+        r2 = subprocess.run(["bash", hook], input=first, capture_output=True,
+                            text=True, env=env)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(json.loads(r2.stdout), {})
+        self.assertFalse(os.path.exists(pane_file),
+                         "reopened pane after user toggled it off")
+
+    def test_agy_watcher_retires_promptly_when_owner_pid_exits(self):
+        home = os.path.join(self.tmp, "home")
+        state = os.path.join(self.tmp, "state")
+        fake_bin = os.path.join(self.tmp, "bin")
+        os.makedirs(fake_bin, exist_ok=True)
+        os.makedirs(os.path.join(state, "pane"), exist_ok=True)
+        tmux = os.path.join(fake_bin, "tmux")
+        # list-panes returns empty so pane_close_recorded sees the pane gone.
+        with open(tmux, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(tmux, 0o755)
+
+        sid = "77777777-7777-7777-7777-777777777777"
+        path = self._agy_transcript(sid, [self._planner(1)])
+        pane_file = os.path.join(state, "pane", sid + ".pane")
+        with open(pane_file, "w") as f:
+            f.write("tmux\n%88\n/fake/root\n999999\n")
+
+        watch = os.path.abspath(os.path.join(HERE, "..", "bin", "watch.sh"))
+        env = dict(os.environ)
+        env.update({
+            "HOME": home,
+            "PATH": fake_bin + ":" + env.get("PATH", ""),
+            "PANE_NO_NETWORK": "1",
+            "XDG_STATE_HOME": state,
+            "XDG_CONFIG_HOME": os.path.join(self.tmp, "config"),
+        })
+        r = subprocess.run(["bash", watch, sid, path, "1", "auto"],
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, env=env, timeout=6)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(pane_file),
+                         "stale pane file should be removed on retire")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
