@@ -65,11 +65,18 @@ DEFAULT_CONTEXT = 200000
 # Family fallback for a model we have never heard of. Better than $0.00: the
 # panel marks these estimated so the number is never silently trusted.
 FAMILY = (
-    ("fable",  (10.0, 50.0)),
-    ("mythos", (10.0, 50.0)),
-    ("opus",   (5.0,  25.0)),
-    ("sonnet", (3.0,  15.0)),
-    ("haiku",  (1.0,   5.0)),
+    ("fable",    (10.0, 50.0)),
+    ("mythos",   (10.0, 50.0)),
+    ("opus",     (5.0,  25.0)),
+    ("sonnet",   (3.0,  15.0)),
+    ("haiku",    (1.0,   5.0)),
+    ("neon",     (2.5,  15.0)),
+    ("carbon",   (1.25, 10.0)),
+    ("hydrogen", (0.3,   2.5)),
+    ("argon",    (0.3,   2.5)),
+    ("pro",      (1.25, 10.0)),
+    ("flash",    (0.3,   2.5)),
+    ("gemini",   (1.25, 10.0)),
 )
 
 LITELLM_URL = ("https://raw.githubusercontent.com/BerriAI/litellm/main/"
@@ -130,9 +137,9 @@ def _refresh_if_stale(path):
 
     slim = {}
     for name, e in raw.items():
-        if not isinstance(e, dict) or "claude" not in name:
+        if not isinstance(e, dict) or ("claude" not in name and "gemini" not in name):
             continue
-        if e.get("litellm_provider") != "anthropic":
+        if e.get("litellm_provider") not in ("anthropic", "gemini", "vertex_ai-language-models"):
             continue
         inp = e.get("input_cost_per_token")
         out = e.get("output_cost_per_token")
@@ -199,8 +206,9 @@ class Pricing:
             i, o = BUNDLED[best]
             return {"input": i, "output": o}, True
 
+        low = base.lower()
         for key, (i, o) in FAMILY:
-            if key in base:
+            if key in low:
                 return {"input": i, "output": o}, False
         return None, False
 

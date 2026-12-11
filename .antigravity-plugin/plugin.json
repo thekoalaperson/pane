@@ -1,0 +1,19 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "pane",
+  "displayName": "Pane",
+  "version": "0.16.0",
+  "description": "Live side-pane usage monitor for Claude Code and Antigravity CLI (herdr, tmux, Orca, WezTerm, iTerm2): per-model cost, subagent spend, and 5h burn rate read straight from session transcripts.",
+  "author": {
+    "name": "Kartavya Kothari",
+    "url": "https://github.com/thekoalaperson"
+  },
+  "homepage": "https://github.com/thekoalaperson/pane",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thekoalaperson/pane"
+  },
+  "suggestedPrompts": [
+    "Toggle the live usage pane for this session"
+  ]
+}

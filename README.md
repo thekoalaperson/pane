@@ -1,12 +1,12 @@
 # pane
 
-A Claude Code plugin that pops open a **side pane** showing a **live,
-change-driven cost readout** for the session you just started — and closes that
-pane automatically when the session ends.
+A Claude Code and Antigravity CLI (`agy`) plugin that pops open a **side pane**
+showing a **live, change-driven cost readout** for the session you just started
+— and closes that pane automatically when the session ends.
 
-It reads Claude Code's own transcripts, so it prices **every model** (including
-ones released after this plugin was), counts **subagent and workflow spend**
-against the session that spawned it, and renders in ~0.07s.
+It reads Claude Code's and Antigravity's own transcripts, so it prices **every
+model** (including ones released after this plugin was), counts **subagent and
+workflow spend** against the session that spawned it, and renders in ~0.07s.
 
 It works in **herdr**, **tmux**, **Orca**, **WezTerm**, and **iTerm2**, on
 **macOS and Linux**.
@@ -16,9 +16,10 @@ It works in **herdr**, **tmux**, **Orca**, **WezTerm**, and **iTerm2**, on
        alt="A live cost pane — spend, per-model breakdown, burn rate, and a tokens-per-turn sparkline — in a side pane beside a Claude Code session">
 </p>
 
-> **Status:** v0.15.0 — supports herdr (macOS/Linux), tmux (macOS/Linux),
-> Orca (macOS/Linux), WezTerm (macOS/Linux), and iTerm2 (macOS). In any other terminal
-> the hooks no-op silently, so it's safe to install anywhere.
+> **Status:** v0.16.0 — supports Claude Code and Antigravity CLI (`agy`) across
+> herdr (macOS/Linux), tmux (macOS/Linux), Orca (macOS/Linux), WezTerm
+> (macOS/Linux), and iTerm2 (macOS). In any other terminal the hooks no-op
+> silently, so it's safe to install anywhere.
 
 ## Why
 
@@ -107,8 +108,17 @@ Inside Claude Code:
 /plugin install pane@pane
 ```
 
-Then start a fresh `claude` in herdr, tmux, Orca, WezTerm, or iTerm2 — a side
-pane opens automatically.
+Inside Antigravity CLI (`agy`):
+
+```sh
+agy plugin install https://github.com/thekoalaperson/pane
+```
+
+Then start a fresh `claude` or `agy` in herdr, tmux, Orca, WezTerm, or iTerm2 — a
+side pane opens automatically. (Antigravity has no `SessionEnd` hook, so the
+watcher monitors the owning `agy` PID and closes the pane automatically after
+`agy` exits. Rate-limit meters stay off on `agy` sessions to preserve the
+zero-network invariant; use `portal` or `agy usage` for live quota.)
 
 <details>
 <summary>Local development install</summary>
